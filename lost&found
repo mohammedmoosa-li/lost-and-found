@@ -1,0 +1,202 @@
+// Controllers/AccountController.cs
+
+[HttpGet]
+public IActionResult Login()
+{
+    return View(new LoginViewModel());
+}
+
+[HttpPost]
+[ValidateAntiForgeryToken]
+public async Task<IActionResult> Login(LoginViewModel vm)
+{
+    if (!ModelState.IsValid)
+        return View(vm);
+
+    var user = await _db.Users
+        .FirstOrDefaultAsync(u => u.UniversityId == vm.UniversityId);
+
+    if (user == null || !BCrypt.Net.BCrypt.Verify(vm.Password, user.PasswordHash))
+    {
+        await _audit.LogAsync(
+            "Failed login attempt",
+            $"Entered University ID: {vm.UniversityId}",
+            universityId: vm.UniversityId,
+            role: "Anonymous"
+        );
+
+        ModelState.AddModelError(string.Empty, "Invalid University ID or Password");
+        return View(vm);
+    }
+
+    var claims = new List<Claim>
+    {
+        new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
+        new Claim(ClaimTypes.Name, user.FullName),
+        new Claim("UniversityId", user.UniversityId),
+        new Claim("Building", user.Building),
+        new Claim(ClaimTypes.Role, user.Role)
+    };
+
+    var identity = new ClaimsIdentity(
+        claims,
+        CookieAuthenticationDefaults.AuthenticationScheme
+    );
+
+    await HttpContext.SignInAsync(
+        CookieAuthenticationDefaults.AuthenticationScheme,
+        new ClaimsPrincipal(identity)
+    );
+
+    return RedirectToAction("Index", "Home");
+}
+    await _audit.LogAsync {user.Role}", universityId: user.UniversityId, role: user.Role);
+
+    return user.Role switch
+    {
+        "Admin"    => RedirectToAction("Index", "Admin"),
+        "Security" => RedirectToAction("Create", "LostItems"),
+        _          => RedirectToAction("Index", "Home")
+    };
+@model LoginViewModel
+@{
+    ViewData["Title"] = "Login";
+    Layout = "_Layout";
+}
+
+<div class="card auth-card">
+    <div class="auth-header">
+        <div class="auth-logo">
+            <img src="~/images/mec-logo.png" alt="MEC Logo" />
+        </div>
+        <h4 class="mb-1">MEC Lost & Found System</h4>
+        <small>Middle East College</small>
+    </div>
+
+    <div class="card-body p-4">
+        <h5 class="text-center mb-3">Login</h5>
+
+        <form asp-action="Login" method="post">
+            <div asp-validation-summary="ModelOnly" class="text-danger small"></div>
+
+            <div class="mb-3">
+                <label asp-for="UniversityId" class="form-label"></label>
+                <input asp-for="UniversityId" class="form-control" />
+            </div>
+
+            <div class="mb-3">
+                <label asp-for="Password" class="form-label"></label>
+                <input asp-for="Password" class="form-control" />
+            </div>
+
+            <button type="submit" class="btn btn-primary w-100">
+                Login
+            </button>
+        </form>
+
+        <hr />
+        <div class="text-center">
+            <span>New user?</span>
+            <a asp-action="Register">Create Account</a>
+        </div>
+    </div>
+</div>
+[HttpGet]
+public IActionResult Register()
+{
+    ViewBag.Buildings = AllowedBuildings;
+    return View(new RegisterViewModel());
+}
+
+[HttpPost]
+[ValidateAntiForgeryToken]
+public async Task<IActionResult> Register(RegisterViewModel vm)
+{
+    ViewBag.Buildings = AllowedBuildings;
+
+    if (!AllowedBuildings.Contains(vm.Building))
+        ModelState.AddModelError(nameof(vm.Building), "Invalid building name");
+
+    if (await _db.Users.AnyAsync(u => u.UniversityId == vm.UniversityId))
+        ModelState.AddModelError(nameof(vm.UniversityId), "University ID already exists");
+
+    if (!ModelState.IsValid)
+        return View(vm);
+
+    var user = new User
+    {
+        UniversityId = vm.UniversityId.Trim(),
+        FullName = vm.FullName.Trim(),
+        Building = vm.Building,
+        Role = "Student",
+        PasswordHash = BCrypt.Net.BCrypt.HashPassword(vm.Password)
+    };
+
+    _db.Users.Add(user);
+    await _db.SaveChangesAsync();
+
+    await _audit.LogAsync("Student account created", $"Building: {user.Building}");
+
+    TempData["Success"] = "Account created successfully. You can now login.";
+    return RedirectToAction("Login");
+}
+[HttpPost]
+[ValidateAntiForgeryToken]
+[Authorize(Policy = "StudentOrSecurity")]
+public async Task<IActionResult> Create(LostItemViewModel vm)
+{
+    ViewBag.Buildings = AllowedBuildings;
+
+    if (!AllowedBuildings.Contains(vm.Building))
+        ModelState.AddModelError(nameof(vm.Building), "Invalid building");
+
+    if (!ModelState.IsValid)
+        return View(vm);
+
+    int.TryParse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out var userId);
+
+    var item = new LostItem
+    {
+        UniversityId = vm.UniversityId,
+        FullName = vm.FullName,
+        Building = vm.Building,
+        ItemType = vm.ItemType,
+        Description = vm.Description,
+        Status = "Pending",
+        CreatedByUserId = userId
+    };
+
+    _db.LostItems.Add(item);
+    await _db.SaveChangesAsync();
+
+    await _audit.LogAsync("Lost item reported", $"Item: {item.ItemType}");
+
+    TempData["Success"] = "Lost item reported successfully";
+    return RedirectToAction("Index", "Home");
+}
+public async Task<IActionResult> Index()
+{
+    var items = await _db.LostItems
+        .Where(i => i.Status == "Pending")
+        .OrderByDescending(i => i.CreatedAt)
+        .ToListAsync();
+
+    return View(items);
+}
+
+[HttpPost]
+public async Task<IActionResult> Resolve(int id, string decision)
+{
+    var item = await _db.LostItems.FindAsync(id);
+    if (item == null) return NotFound();
+
+    item.Status = decision == "delivered" ? "Delivered" : "Not Delivered";
+    item.ResolvedAt = DateTime.UtcNow;
+
+    await _db.SaveChangesAsync();
+
+    await _audit.LogAsync("Item resolved", $"Item ID: {item.Id}");
+
+    return RedirectToAction("Index");
+}
+
